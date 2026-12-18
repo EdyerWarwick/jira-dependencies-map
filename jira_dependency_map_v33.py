@@ -4,7 +4,7 @@ import subprocess,sys,time,threading,webbrowser,os,base64,json,ctypes
 from collections import defaultdict,deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 import requests as req
 from flask import Flask,Response,jsonify,request
 
@@ -90,7 +90,7 @@ PREFERENCES_FILE=os.path.join(PREFERENCES_DIR,"preferences.txt")
 DEFAULT_PREFERENCES={
     "showCompleted":False,"filterUser":"","filterDue":"all","includeWithRemarkable":True,
     "customJql":"","useJiraModal":False,"showMiniMap":True,"startingView":"default","personalUserAccountId":"","personalUserName":"","myViewSorts":{},"dashboardTabSorts":{},
-    "ganttScale":12,"ganttShowDependencies":True,"ganttNarrow":False,
+    "ganttScale":12,"ganttShowDependencies":True,"ganttNarrow":False,"ganttShowEpics":False,
     "myViewColumns":["key","summary","priority","dueDate","epic","status","blockers","blocked","riskScore","riskReasons"],"milestoneSort":"dueDate","collapseMilestoneBlockers":False,
 }
 _preferences_lock=threading.Lock()
@@ -109,6 +109,7 @@ def _normalise_preferences(data):
     out["ganttScale"]=out["ganttScale"] if out["ganttScale"] in (6,12,20) and type(out["ganttScale"]) is int else 12
     out["ganttShowDependencies"]=out["ganttShowDependencies"] is not False
     out["ganttNarrow"]=out["ganttNarrow"] is True
+    out["ganttShowEpics"]=out["ganttShowEpics"] is True
     allowed_columns={"key","summary","priority","dueDate","epic","status","blockers","blocked","hasDescription","riskScore","riskReasons"}
     columns=out.get("myViewColumns")
     defaults=DEFAULT_PREFERENCES["myViewColumns"]
@@ -787,7 +788,7 @@ def _jira_schedule_fields():
         return list(result)
 
 def _base_issue_fields():
-    return ["summary","description","status","priority","assignee","duedate","created","issuelinks","parent","customfield_10014","labels"] + _jira_schedule_fields()
+    return ["summary","description","status","priority","assignee","duedate","created","issuelinks","parent","issuetype","customfield_10014","labels"] + _jira_schedule_fields()
 
 
 def _completed_jql(jql):
@@ -862,7 +863,7 @@ def _background_completed_load(jql, active_raw, generation=None):
         raw=[]
         _merge_issues(raw,active_raw)
         _merge_issues(raw,completed)
-        graph=serialize_graph(raw,jql)
+        graph=serialize_graph(raw,jql,jira_fetch_gantt_epics(raw))
         with _completed_loads_lock:
             _completed_loads[key]={"status":"ready","fetched":len(raw),"detail":f"{len(raw):,} total tickets downloaded","graph":graph,"error":None}
         print(f"  Background completed load complete for generation {generation}: {len(raw):,} total tickets")
@@ -908,6 +909,166 @@ def _extract_epic(fields):
     if epic_key and isinstance(epic_key,str):
         return {"key":epic_key,"summary":"","url":f"{JIRA_BASE_URL}/browse/{epic_key}"}
     return None
+
+def jira_fetch_gantt_epics(raw_issues):
+    """Read Epic parent metadata without including Epic issues in the board graph.
+
+    The usual board JQL deliberately excludes Epics. Search for parents by
+    explicit keys, verify their *issue type*, and read their start/due dates.
+    A failed optional parent lookup must not stop the dependency map loading.
+    """
+    import re
+    keys=set()
+    fallback={}
+    for raw in raw_issues:
+        fields=raw.get("fields") or {}
+        known=_extract_epic(fields)
+        if known:
+            fallback[known["key"]]={"key":known["key"],"summary":known.get("summary") or "",
+                                     "startDate":None,"dueDate":None,"status":"","assignee":"Unassigned"}
+            keys.add(known["key"])
+        # Parent fields may lack an issue type in some Jira bulk responses;
+        # check the actual parent issue type before accepting the relationship.
+        parent=(fields.get("parent") or {}).get("key")
+        if parent:
+            keys.add(str(parent))
+    keys=sorted(k for k in keys if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-\d+",k))
+    if not keys:
+        return list(fallback.values())
+    found={}
+    try:
+        fields=["summary","issuetype","status","assignee","duedate"]+_jira_schedule_fields()
+        for pos in range(0,len(keys),200):
+            batch=keys[pos:pos+200]
+            issue_jql="key in ("+", ".join(batch)+") AND issuetype = Epic"
+            for issue in _jira_search(issue_jql,fields,"Gantt epic parents"):
+                f=issue.get("fields") or {}
+                if str((f.get("issuetype") or {}).get("name") or "").casefold()!="epic":
+                    continue
+                key=issue.get("key")
+                if not key:continue
+                found[key]={"key":key,"summary":f.get("summary") or "",
+                    "startDate":next((str(f.get(field))[:10] for field in _jira_schedule_fields_cache or () if f.get(field)),None),
+                    "dueDate":f.get("duedate") or None,
+                    "status":(f.get("status") or {}).get("name") or "",
+                    "assignee":(f.get("assignee") or {}).get("displayName") or "Unassigned"}
+    except Exception as exc:
+        print(f"  Optional Gantt Epic lookup failed; using known parent references: {exc}")
+    # Only verified Epics, plus references whose parent type was already
+    # confirmed in Jira's child issue data, are valid grouping candidates.
+    fallback.update(found)
+    return sorted(fallback.values(),key=lambda item:item["key"])
+
+
+def jira_fetch_complete_epic_child_bounds(epic_keys):
+    """Calculate Epic date bounds across ALL direct Jira child issues.
+
+    Deliberately independent of the board's custom JQL, Show completed,
+    selected chain and milestone filters. This is requested lazily by the
+    Gantt: the ordinary board startup does not re-fetch every Epic child.
+    """
+    import re
+    keys=sorted({str(k).strip() for k in epic_keys or []})
+    if len(keys)>1000 or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-\d+",k) for k in keys):
+        raise ValueError("Invalid Epic issue keys.")
+    if not keys:
+        return {}
+    children_by_key={}
+    fields=["parent","customfield_10014","issuetype","duedate","created","issuelinks"]+_jira_schedule_fields()
+    key_set=set(keys)
+    for offset in range(0,len(keys),80):
+        batch=keys[offset:offset+80]
+        values=", ".join(batch)
+        # Jira Cloud's unified Parent field covers modern team-managed and
+        # company-managed Epic relationships, regardless of child status.
+        found=_jira_search_parallel(f"parent in ({values})",fields,"Gantt full Epic children")
+        for issue in found:
+            children_by_key[issue.get("key")]=issue
+        # Legacy company-managed projects may still use the Epic Link field.
+        # Older/newer Jira instances can reject it, so fall back cleanly to
+        # the universal Parent query if that optional field is unavailable.
+        try:
+            legacy=_jira_search_parallel(f'"Epic Link" in ({values})',fields,"Gantt legacy Epic children")
+            for issue in legacy:
+                children_by_key[issue.get("key")]=issue
+        except Exception as exc:
+            # Jira Cloud can legitimately reject the removed Epic Link field.
+            # Other failures must not silently produce incomplete Epic spans.
+            if "400" not in str(exc):
+                raise
+            print(f"  Optional legacy Epic Link JQL unsupported; using Parent: {exc}")
+
+    children={key:[] for key in keys}
+    for issue in children_by_key.values():
+        f=issue.get("fields") or {}
+        kind=f.get("issuetype") or {}
+        # Subtasks are not direct Epic children; their parent is a task.
+        if kind.get("subtask") is True: continue
+        parent=(f.get("parent") or {}).get("key") or ""
+        legacy=f.get("customfield_10014") or ""
+        epic_key=parent if parent in key_set else legacy if legacy in key_set else None
+        if epic_key:
+            children[epic_key].append(issue)
+
+    # Use direct blocker due dates when calculating each child's start. Jira
+    # may have blockers outside the Epic (or board JQL), so fetch those due
+    # dates as well instead of incorrectly falling back to creation.
+    due_dates={}
+    for issue in children_by_key.values():
+        f=issue.get("fields") or {}
+        due_dates[issue.get("key")]=f.get("duedate")
+    missing_blocker_keys=set()
+    blocker_map={}
+    for child_group in children.values():
+        for issue in child_group:
+            key=issue["key"]
+            blockers=set()
+            for link in (issue.get("fields") or {}).get("issuelinks") or []:
+                pair=_block_link(key,link)
+                if pair and pair[1]==key:
+                    blockers.add(pair[0])
+            blocker_map[key]=blockers
+            missing_blocker_keys.update(blockers-set(due_dates))
+    if missing_blocker_keys:
+        pending_blockers=sorted(missing_blocker_keys)
+        for idx in range(0,len(pending_blockers),200):
+            batch=pending_blockers[idx:idx+200]
+            try:
+                for issue in _jira_search_parallel("key in ("+", ".join(batch)+")",["duedate"],"Gantt external child blockers"):
+                    due_dates[issue["key"]]=(issue.get("fields") or {}).get("duedate")
+            except Exception as exc:
+                # Missing/inaccessible external blockers cannot be scheduled;
+                # retain available child dates rather than failing the chart.
+                print(f"  Gantt Epic external blocker dates unavailable: {exc}")
+
+    def jira_day(raw):
+        try:
+            return date.fromisoformat(str(raw)[:10]) if raw else None
+        except (ValueError,TypeError):
+            return None
+
+    result={}
+    for epic_key,group in children.items():
+        starts=[];ends=[]
+        for issue in group:
+            f=issue.get("fields") or {}
+            due=jira_day(f.get("duedate"))
+            explicit=next((jira_day(f.get(fid)) for fid in (_jira_schedule_fields_cache or ()) if jira_day(f.get(fid)) is not None),None)
+            blockers=[jira_day(due_dates.get(blocker)) for blocker in blocker_map.get(issue["key"],())]
+            blockers=[day for day in blockers if day is not None]
+            last=max(blockers) if blockers else None
+            # Match the browser's ganttScheduleForIssue, including the
+            # same-day blocker/due-date exception.
+            start=(explicit if explicit is not None else
+                   last if last is not None and last==due else
+                   last+timedelta(days=1) if last is not None else
+                   jira_day(f.get("created")))
+            if start is not None: starts.append(start)
+            if due is not None: ends.append(due)
+        result[epic_key]={"start":min(starts).isoformat() if starts else None,
+                          "end":max(ends).isoformat() if ends else None,
+                          "childCount":len(group)}
+    return result
 
 # ---------------------------------------------------------------------------
 # Graph logic
@@ -1078,8 +1239,17 @@ def calculate_levels(issues,edges):
     return {key:level[component_of[key]] for key in issues},cycles
 
 
-def serialize_graph(raw, jql=None):
+def serialize_graph(raw, jql=None, gantt_epics=None):
     issues,edges=parse_dependency_graph(raw); levels,cycles=calculate_levels(issues,edges); out=[]
+    gantt_epics=list(gantt_epics or [])
+    epic_by_key={epic["key"]:epic for epic in gantt_epics}
+    for raw_issue in raw:
+        fields=raw_issue.get("fields") or {}
+        parent=(fields.get("parent") or {}).get("key")
+        if raw_issue.get("key") in issues and parent in epic_by_key and not issues[raw_issue["key"]]["epic"]:
+            info=epic_by_key[parent]
+            issues[raw_issue["key"]]["epic"]={"key":parent,"summary":info.get("summary") or "",
+                                                  "url":f"{JIRA_BASE_URL}/browse/{parent}"}
     for k,v in issues.items():
         out.append({
             "key":k,"summary":v["summary"],"status":v["status"],"priority":v["priority"],"assignee":v.get("assignee") or "Unassigned","assigneeAccountId":v.get("assigneeAccountId"),
@@ -1093,7 +1263,7 @@ def serialize_graph(raw, jql=None):
             "level":levels.get(k,0),"cycle":k in cycles
         })
     out.sort(key=lambda x:(x["level"],x["key"]))
-    return {"issues":out,"edges":[{"from":a,"to":b} for a,b in sorted(edges)],
+    return {"issues":out,"epics":gantt_epics,"edges":[{"from":a,"to":b} for a,b in sorted(edges)],
             "levels":max((i["level"] for i in out),default=0),
             "cycleKeys":sorted(cycles),"total":len(out),"jql":str(jql or JQL_QUERY).strip() or JQL_QUERY}
 
@@ -1122,12 +1292,27 @@ def api_dependencies():
             # snapshot into a newer refresh.
             _start_background_full_load(active_jql, raw, generation)
             downloaded=time.perf_counter()
-            graph=serialize_graph(raw,active_jql)
+            graph=serialize_graph(raw,active_jql,jira_fetch_gantt_epics(raw))
             print(f"  TIMING active fetch={downloaded-started:.2f}s serialize={time.perf_counter()-downloaded:.2f}s total={time.perf_counter()-started:.2f}s")
             return jsonify(graph)
-        return jsonify(serialize_graph(jira_fetch_all_issues(active_jql), active_jql))
+        raw=jira_fetch_all_issues(active_jql)
+        return jsonify(serialize_graph(raw,active_jql,jira_fetch_gantt_epics(raw)))
     except RuntimeError as e: return jsonify({"error":str(e)}),502
     except Exception as e: return jsonify({"error":f"Unexpected error: {e}"}),500
+
+
+@app.route("/api/gantt-epic-bounds",methods=["POST"])
+def api_gantt_epic_bounds():
+    try:
+        body=request.get_json(silent=True) or {}
+        keys=body.get("keys",[])
+        if not isinstance(keys,list):
+            return jsonify({"error":"Expected a list of Epic keys."}),400
+        return jsonify({"bounds":jira_fetch_complete_epic_child_bounds(keys)})
+    except ValueError as exc:
+        return jsonify({"error":str(exc)}),400
+    except Exception as exc:
+        return jsonify({"error":f"Could not retrieve all Epic children: {exc}"}),502
 
 @app.route("/api/completed-status")
 def api_completed_status():
@@ -1523,7 +1708,8 @@ def _gantt_pdf_bytes(payload):
                      'start':start,'end':end,'color':color,
                      'source':str(item.get('source') or '')[:70],
                      'reason':str(item.get('reason') or '')[:140],
-                     'milestone':bool(item.get('milestone'))})
+                     'milestone':bool(item.get('milestone')), 'epic':item.get('isEpic') is True,
+                     'epic_child':item.get('epicChild') is True})
     scheduled=[r for r in rows if r['start'] is not None and r['end'] is not None and r['end']>=r['start']]
     unscheduled=[r for r in rows if r['start'] is None or r['end'] is None or r['end']<r['start']]
     # Wider label columns on every paper size, with word-wrapped summaries.
@@ -1563,8 +1749,8 @@ def _gantt_pdf_bytes(payload):
                              break_on_hyphens=False,replace_whitespace=True) or ['']
 
     def pdf_row_layout(r,mode):
-        key_label=r['key']+(('  [Milestone]' if is_whole_project or is_milestone else '  [Selected]') if r['milestone'] and not is_overview else '')
-        avail=left_w-47   # badge + right padding
+        key_label=('  ' if r['epic_child'] else '')+r['key']+('  [Epic]' if r['epic'] else '')+(('  [Milestone]' if is_whole_project or is_milestone else '  [Selected]') if r['milestone'] and not is_overview else '')
+        avail=left_w-47-(13 if r['epic_child'] else 0)   # badge + child indentation
         if narrow:
             combined=key_label+'  |  '+r['summary']
             lines=wrap_label(combined,avail,9)
@@ -1709,19 +1895,20 @@ def _gantt_pdf_bytes(payload):
             height=label['height']
             y=next_y-height;cy=y+height/2;next_y=y
             row_centers[r['key']]=cy
-            if idx%2==1: cmds.append(rect(margin,y,page_w-2*margin,height,'#f8fafc'))
+            if r['epic']:cmds.append(rect(margin,y,page_w-2*margin,height,'#faf3ff'))
+            elif idx%2==1: cmds.append(rect(margin,y,page_w-2*margin,height,'#f8fafc'))
             cmds.append(line(margin,y,page_w-margin,y,'#e2e8f0',.45))
             cmds.append(assignee_badge(margin+left_w-16,cy,r['assignee']))
             # Start at the upper edge and work down. One PDF line per wrapped
             # line, rather than the former one-line fit_label() truncation.
             baseline=y+height-12.
             for head in label['heading']:
-                cmds.append(txt(margin+8,baseline,head,9,True,'#172033'))
+                cmds.append(txt(margin+8+(13 if r['epic_child'] else 0),baseline,head,9,True,'#8032ac' if r['epic'] else '#172033'))
                 baseline-=11.
             if label['heading']: baseline-=2.
             for summary_line in label['summary']:
-                cmds.append(txt(margin+8,baseline,summary_line,9 if narrow else 8,
-                                False,'#172033' if narrow else '#475569'))
+                cmds.append(txt(margin+8+(13 if r['epic_child'] else 0),baseline,summary_line,9 if narrow else 8,
+                                False,'#8032ac' if r['epic'] else ('#172033' if narrow else '#475569')))
                 baseline-=11. if narrow else 10.
             if mode=='timeline' and r['start'] is not None and r['end'] is not None and r['end']>=r['start']:
                 a=max(r['start'],begin); b=min(r['end'],finish)
@@ -2924,6 +3111,7 @@ body.jira-loading #dependency-status,
 .milestone-sort-label select{background:#fff;border:1px solid #cbd5e1;border-radius:6px;padding:6px 8px;color:#334155;font:inherit}
 .my-view-sort-status{color:#64748b;font-size:11px}
 .my-view-save-sort{border:1px solid #6366f1;border-radius:7px;padding:8px 12px;background:#4f46e5;color:#fff;cursor:pointer;font-weight:750;font-size:12px}
+.my-view-save-sort.table-csv{display:inline-grid;place-items:center;padding:6px;width:34px;height:34px}
 .my-view-save-sort:hover{background:#4338ca}
 .my-view-save-sort:disabled{background:#e2e8f0;border-color:#cbd5e1;color:#64748b;cursor:default}
 /* Keep the wide table inside the My view card, with its own horizontal scroll. */
@@ -3051,6 +3239,17 @@ body.gantt-open{overflow:hidden}
 .gantt-hover-guide[hidden],.gantt-hover-date[hidden]{display:none!important}
 .gantt-hover-date{position:absolute;top:44px;z-index:21;transform:translateX(-50%);pointer-events:none;white-space:nowrap;border:1px solid #fecaca;border-radius:3px;background:#fff7f7;color:#991b1b;padding:1px 4px;font-size:10px;font-weight:700;line-height:14px;box-shadow:0 1px 2px #0001}
 .gantt-milestone-tag{font-size:8px;color:#92400e;background:#fef3c7;border-radius:3px;padding:2px 4px;margin-left:5px;font-weight:800}
+.gantt-epic-actions{display:inline-flex;align-items:center;gap:4px}
+.gantt-epic-actions[hidden],#gantt-epics-control[hidden]{display:none!important}
+.gantt-task-row.gantt-epic-row{background:#faf3ff}
+.gantt-task-row.gantt-epic-row .gantt-task-label{background:#faf3ff;font-weight:700}
+.gantt-task-row.gantt-epic-row .gantt-task-info>a{color:#8032ac}
+.gantt-epic-toggle{display:inline-flex;align-items:center;justify-content:center;border:1px solid #dfc6f2;border-radius:5px;background:#fff;color:#783a98;padding:2px;width:23px;height:23px;flex:0 0 23px;cursor:pointer;font-size:14px;font-weight:800}
+.gantt-epic-toggle:hover,.gantt-epic-toggle:focus-visible{background:#f3e8ff}
+.gantt-task-row.gantt-epic-child .gantt-task-label{padding-left:36px}
+.gantt-task-row.gantt-epic-row .gantt-bar{height:15px;border-radius:5px}
+.gantt-unscheduled-item.gantt-epic-child{padding-left:22px}
+.gantt-unscheduled-item.gantt-epic-row{background:#faf3ff;color:#8032ac;font-weight:700}
 .gantt-task-track{position:relative;flex:0 0 auto}
 .gantt-calendar-overlay{pointer-events:none;position:absolute;top:0;bottom:0;z-index:0}
 .gantt-week-line{position:absolute;top:0;bottom:0;border-left:1px dashed #e2e8f0}
@@ -3505,7 +3704,7 @@ body.gantt-open{overflow:hidden}
       <div class="gantt-header-main"><div class="gantt-eyebrow">Milestone timeline</div><h2 id="gantt-title"></h2><div id="gantt-counts" class="gantt-counts"></div></div>
       <div class="gantt-actions"><span id="gantt-export-status" class="gantt-export-status" role="status" aria-live="polite"></span><label for="gantt-output" style="font-size:12px">Output <select id="gantt-output" style="padding:7px 9px;border-radius:6px;background:#fff;color:#172033"><option value="A4">A4</option><option value="A3" selected>A3</option><option value="Full screen">Full screen</option></select></label><button type="button" class="gantt-action gantt-export" id="gantt-export">↓ Download PDF</button><button type="button" class="gantt-action" id="gantt-close">Close ×</button></div>
     </div>
-    <div class="gantt-toolbar"><div class="gantt-scale-buttons" role="group" aria-label="Timeline zoom"><button type="button" class="gantt-scale" data-gantt-scale="6">Compact</button><button type="button" class="gantt-scale active" data-gantt-scale="12">Normal</button><button type="button" class="gantt-scale" data-gantt-scale="20">Expanded</button></div><label class="gantt-dependency-toggle"><input type="checkbox" id="gantt-show-dependencies" checked> Show dependencies</label><label class="gantt-dependency-toggle"><input type="checkbox" id="gantt-narrow"> Narrow</label><div class="gantt-legend"><span id="gantt-legend-active"><b style="background:#2563eb"></b>In progress</span><span id="gantt-legend-completed"><b style="background:#16a34a"></b>Completed</span><span id="gantt-legend-remarkable"><b style="background:#d97706"></b>With Remarkable</span><span id="gantt-legend-milestone"><i class="gantt-legend-milestone"></i>Milestone</span><span id="gantt-legend-dependencies">→ Dependencies</span><span style="color:#ef4444">│ Today</span></div></div>
+    <div class="gantt-toolbar"><div class="gantt-scale-buttons" role="group" aria-label="Timeline zoom"><button type="button" class="gantt-scale" data-gantt-scale="6">Compact</button><button type="button" class="gantt-scale active" data-gantt-scale="12">Normal</button><button type="button" class="gantt-scale" data-gantt-scale="20">Expanded</button></div><label class="gantt-dependency-toggle"><input type="checkbox" id="gantt-show-dependencies" checked> Show dependencies</label><label class="gantt-dependency-toggle"><input type="checkbox" id="gantt-narrow"> Narrow</label><label class="gantt-dependency-toggle" id="gantt-epics-control"><input type="checkbox" id="gantt-show-epics"> Show epics</label><span class="gantt-epic-actions" id="gantt-epic-actions" hidden><button class="gantt-scale" type="button" id="gantt-expand-epics">Expand all</button><button class="gantt-scale" type="button" id="gantt-collapse-epics">Collapse all</button></span><div class="gantt-legend"><span id="gantt-legend-active"><b style="background:#2563eb"></b>In progress</span><span id="gantt-legend-completed"><b style="background:#16a34a"></b>Completed</span><span id="gantt-legend-remarkable"><b style="background:#d97706"></b>With Remarkable</span><span id="gantt-legend-epic"><b style="background:#c167f3"></b>Epic</span><span id="gantt-legend-milestone"><i class="gantt-legend-milestone"></i>Milestone</span><span id="gantt-legend-dependencies">→ Dependencies</span><span style="color:#ef4444">│ Today</span></div></div>
     <div id="gantt-chart" class="gantt-chart-wrap" aria-label="Milestone Gantt timeline"></div>
     <div id="gantt-unscheduled" class="gantt-unscheduled"></div>
   </section>
@@ -3555,7 +3754,7 @@ const state = {
   myViewSavedSorts:{}, myViewSort:{field:'priority',direction:'asc'}, myViewColumns:['key','summary','priority','dueDate','epic','status','blockers','blocked','riskScore','riskReasons'], milestoneSort:'dueDate', collapseMilestoneBlockers:false, ganttReturnToMilestones:false, ganttReturnContext:null,
   dashboardSavedSorts:{},dashboardDraftSorts:{},dashboardTab:'needs-attention',dashboardPages:{},dashboardAttentionFilter:'',dashboardWorkloadSort:'tickets-desc',myViewHighlightDue:'',
   startingView:'default',
-  showMiniMap:true, customJql:'', useJiraModal:false, ganttScale:12, ganttShowDependencies:true, ganttNarrow:false, currentUserName:'', currentUserAccountId:'', personalUserOverride:false, personalTicketFilter:'',
+  showMiniMap:true, customJql:'', useJiraModal:false, ganttScale:12, ganttShowDependencies:true, ganttNarrow:false, ganttShowEpics:false, epics:[], currentUserName:'', currentUserAccountId:'', personalUserOverride:false, personalTicketFilter:'',
   displayIssues:[], displayEdges:[], displayLevels:0,
   hoverKey:null, hoverLockKey:null,
   returnMilestoneKey:null,
@@ -3717,6 +3916,7 @@ async function loadPreferences(){
     state.ganttScale=[6,12,20].includes(saved.ganttScale) ? saved.ganttScale : 12;
     state.ganttShowDependencies=saved.ganttShowDependencies!==false;
     state.ganttNarrow=saved.ganttNarrow===true;
+    state.ganttShowEpics=saved.ganttShowEpics===true;
     state.myViewColumns=normaliseMyViewColumns(saved.myViewColumns);
     state.milestoneSort=['dueDate','priority','assignee'].includes(saved.milestoneSort)?saved.milestoneSort:'dueDate';
     state.collapseMilestoneBlockers=saved.collapseMilestoneBlockers===true;
@@ -3749,7 +3949,7 @@ async function savePreferences(updates){
         includeWithRemarkable:state.includeWithRemarkable!==false,
         customJql:state.customJql||'', useJiraModal:!!state.useJiraModal,
         showMiniMap:state.showMiniMap!==false, startingView:state.startingView || 'default',
-        ganttScale:state.ganttScale, ganttShowDependencies:state.ganttShowDependencies!==false, ganttNarrow:state.ganttNarrow===true,
+        ganttScale:state.ganttScale, ganttShowDependencies:state.ganttShowDependencies!==false, ganttNarrow:state.ganttNarrow===true, ganttShowEpics:state.ganttShowEpics===true,
         personalUserAccountId:state.currentUserAccountId||'', personalUserName:state.currentUserName||'',
         myViewSorts:state.myViewSavedSorts||{}, dashboardTabSorts:state.dashboardSavedSorts||{},
         myViewColumns:normaliseMyViewColumns(state.myViewColumns),milestoneSort:state.milestoneSort||'dueDate',
@@ -6066,7 +6266,47 @@ function dashboardCompareTable(a,b,tab,risks,graph){
     (sort.field==='riskScore'||tab==='biggest-unblockers'?compare('priority','asc'):0) ||
     a.key.localeCompare(b.key);
 }
-function dashboardTableHtml(risks,tab){
+function tableCsvButton(count){
+  const label='Download full table as CSV ('+count+' tickets)';
+  return '<button type="button" class="my-view-save-sort table-csv" title="'+label+'" aria-label="'+label+'"'+(count?'':' disabled')+'>'+
+    '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg></button>';
+}
+function ticketCsvValue(i,field,graph,ticketRisks){
+  switch(field){
+    case 'epic':return i.epic?.summary?i.epic.summary+' ('+i.epic.key+')':i.epic?.key;
+    case 'assignee':return i.assignee||'Unassigned';
+    case 'priority':return i.priority||'Unspecified';
+    case 'dueDate':return formatDueDate(i.dueDate);
+    case 'blockers':return graph.upstreamCount(i.key);
+    case 'blocked':return graph.downstreamCount(i.key);
+    case 'hasDescription':return i.hasDescription?'Yes':'No';
+    case 'riskScore':return ticketRisks.get(i.key)?.score||0;
+    case 'riskReasons':return (ticketRisks.get(i.key)?.reasons||[]).map(r=>r.label).join(', ');
+    default:return i[field];
+  }
+}
+function downloadTicketCsv({name,headers,rows,graph,ticketRisks}){
+  const quote=value=>{
+    let text=String(value??'');
+    // Keep Jira text that resembles a spreadsheet formula literal.
+    if(/^\s*[=+@-]/.test(text)) text="'"+text;
+    return '"'+text.replace(/"/g,'""')+'"';
+  };
+  const line=values=>values.map(quote).join(',')+'\r\n';
+  const parts=['\uFEFF',line(headers.map(([,label])=>label))];
+  for(const issue of rows){
+    parts.push(line(headers.map(([field])=>ticketCsvValue(issue,field,graph,ticketRisks))));
+  }
+  const url=URL.createObjectURL(new Blob(parts,{type:'text/csv;charset=utf-8'}));
+  const link=document.createElement('a');
+  link.href=url;
+  link.download=name+'-'+localDateKey(new Date())+'.csv';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+function dashboardTableHtml(risks,tab,csv){
   const graph=dashboardGraphTraversal(risks.active);
   const data=dashboardTableData(risks,tab).sort((a,b)=>dashboardCompareTable(a,b,tab,risks,graph));
   const pageSize=30;
@@ -6077,6 +6317,8 @@ function dashboardTableHtml(risks,tab){
   const rows=data.slice(start,start+pageSize);
   const activeSort=dashboardSortForTab(tab);
   const headers=tab==='needs-attention'?[...DASHBOARD_TABLE_FIELDS,['riskScore','Risk score'],['riskReasons','Risk reasons']]:DASHBOARD_TABLE_FIELDS;
+  // Capture the full sorted result before limiting the HTML to one page.
+  Object.assign(csv,{name:'project-overview-'+tab,headers,rows:data,graph,ticketRisks:risks.ticketRisks});
   const headerHtml=headers.map(([field,label])=>{
     if(field==='riskReasons') return '<th scope="col">'+label+'</th>';
     const active=activeSort.field===field;
@@ -6108,12 +6350,12 @@ function dashboardTableHtml(risks,tab){
     ? '<button class="dashboard-clear-attention-filter" type="button">'+(state.dashboardAttentionFilter==='chain-missing-due'?'Chain due date missing':'Missing descriptions')+' only ×</button>':'';
   const sortStatus=dashboardSortChanged(tab)?'Sorting not saved':state.dashboardSavedSorts?.[tab]?'Sorting saved':'Default sorting';
   const pagination=data.length>pageSize?'<nav class="dashboard-table-pagination bottom" aria-label="Table pagination" data-dashboard-page-count="'+pageCount+'"><span class="dashboard-page-count">Showing '+(start+1)+'–'+Math.min(start+pageSize,data.length)+' of '+data.length+'</span><div><button type="button" data-dashboard-page="first"'+(page===1?' disabled':'')+' aria-label="First page">« First</button><button type="button" data-dashboard-page="prev"'+(page===1?' disabled':'')+'>Previous</button><span class="dashboard-page-number">Page '+page+' of '+pageCount+'</span><button type="button" data-dashboard-page="next"'+(page===pageCount?' disabled':'')+'>Next</button><button type="button" data-dashboard-page="last"'+(page===pageCount?' disabled':'')+' aria-label="Last page">Last »</button></div></nav>':'';
-  return '<section class="my-view-table-section dashboard-table-section" id="dashboard-table-panel"><div class="my-view-table-heading"><div><h2>'+esc(title)+' <span class="dashboard-section-count">('+data.length+')</span></h2><p>Active tickets · Select a row to open its dependency chain · Click a column heading to sort</p>'+filterNote+'</div><div class="my-view-sort-actions"><span class="my-view-sort-status">'+sortStatus+'</span><button type="button" class="my-view-save-sort" id="dashboard-save-sort"'+(!dashboardSortChanged(tab)?' disabled':'')+'>Save sort</button></div></div>'+
+  return '<section class="my-view-table-section dashboard-table-section" id="dashboard-table-panel"><div class="my-view-table-heading"><div><h2>'+esc(title)+' <span class="dashboard-section-count">('+data.length+')</span></h2><p>Active tickets · Select a row to open its dependency chain · Click a column heading to sort</p>'+filterNote+'</div><div class="my-view-sort-actions"><span class="my-view-sort-status">'+sortStatus+'</span><button type="button" class="my-view-save-sort" id="dashboard-save-sort"'+(!dashboardSortChanged(tab)?' disabled':'')+'>Save sort</button>'+tableCsvButton(data.length)+'</div></div>'+
     '<div class="my-view-scroll-controls" hidden><span class="my-view-scroll-hint">Scroll to see more columns</span><button type="button" class="my-view-scroll-button" data-my-view-scroll="left" aria-label="Scroll table left">&#8592;</button><button type="button" class="my-view-scroll-button" data-my-view-scroll="right" aria-label="Scroll table right">&#8594;</button></div>'+
     '<div class="my-view-table-scroll" role="region" aria-label="'+esc(title)+' table, horizontally scrollable" tabindex="0"><table class="my-view-table'+(tab==='needs-attention'?' has-risk-columns':'')+'">'+colgroup+'<thead><tr>'+headerHtml+'</tr></thead><tbody>'+
     (rowHtml||'<tr><td class="my-view-empty" colspan="'+headers.length+'">No matching active tickets.</td></tr>')+'</tbody></table></div>'+pagination+'</section>';
 }
-function dashboardOverviewHtml(){
+function dashboardOverviewHtml(csv){
   const risks=dashboardRiskInfo(state.issues||[]);
   const tab=DASHBOARD_TABS.some(x=>x[0]===state.dashboardTab)?state.dashboardTab:'needs-attention';
   const dueSoon=dashboardDueSoon(risks.active,7);
@@ -6156,7 +6398,7 @@ function dashboardOverviewHtml(){
     ? '<div class="dashboard-two-column dashboard-workload-panel">'+
         '<div class="dashboard-section-group">'+dashboardSummarySection('Workload by assignee',dashboardWorkloadHtml(workload,risks),'workload-by-assignee','Risk and health metrics across all active tickets')+'</div>'+
         '<div class="dashboard-section-group">'+dashboardSummarySection('Priority distribution',dashboardPriorityDistributionHtml(priorityDistribution),'priority-distribution-content','Active tickets by Jira priority')+'</div></div>'
-    : dashboardTableHtml(risks,tab);
+    : dashboardTableHtml(risks,tab,csv);
   return '<div class="dashboard"><div class="dashboard-head"><div><div class="dashboard-title">Project overview</div><div class="dashboard-subtitle">Delivery risks, deadlines and priorities across all active tickets.</div></div><div class="dashboard-updated">'+risks.active.length.toLocaleString('en-GB')+' active tickets</div></div>'+
     '<section class="dashboard-section dashboard-overview" id="overview"><div class="dashboard-stats">'+
       '<div class="dashboard-stat dashboard-summary-link dashboard-health-stat '+risks.boardHealthStatus+'" role="button" tabindex="0" data-dashboard-risk-link="needs-attention"><div class="dashboard-health-score-line"><div class="dashboard-stat-value">'+healthScore+'%</div><span class="dashboard-health-status">'+healthLabel+'</span></div><div class="dashboard-stat-label">Board health</div><div class="dashboard-stat-help">Percentage of active tickets without risks, minus 25% of the average risk points. Includes all seven risk areas.</div><div class="dashboard-health-breakdown">'+healthDetails+'</div></div>'+
@@ -6171,7 +6413,9 @@ function dashboardOverviewHtml(){
 }
 function renderDashboard(){
   const start=performance.now();
-  board.insertAdjacentHTML('beforeend',dashboardOverviewHtml());
+  const csv={};
+  board.insertAdjacentHTML('beforeend',dashboardOverviewHtml(csv));
+  board.querySelector('.table-csv')?.addEventListener('click',()=>downloadTicketCsv(csv));
   console.info('[Performance] Dashboard render',{milliseconds:Math.round(performance.now()-start)});
   attachEvents();
   const app=document.getElementById('app');
@@ -6371,7 +6615,7 @@ function compareMyViewIssues(a,b){
 }
 let dashboardMyViewGraph=null;
 let myViewTicketRisks=new Map();
-function myViewTableHtml(risksSnapshot){
+function myViewTableHtml(risksSnapshot,csv){
   const tickets=myViewAssignedIssues();
   const remarkableCount=myViewAssignedIssues(true).filter(isWithRemarkableStatus).length;
   // All active Jira issues must contribute to upstream/downstream counts,
@@ -6387,6 +6631,7 @@ function myViewTableHtml(risksSnapshot){
     const active=state.myViewSort.field===field;
     return '<th scope="col" draggable="true" data-my-col="'+field+'" title="Drag to reorder '+esc(label)+' column" aria-sort="'+(active?(state.myViewSort.direction==='asc'?'ascending':'descending'):'none')+'"><span class="my-view-drag-handle" aria-hidden="true">⠿</span><button type="button" class="'+(active?'active':'')+'" data-my-view-sort="'+field+'">'+esc(label)+' <span aria-hidden="true">'+(active?(state.myViewSort.direction==='asc'?'▲':'▼'):'↕')+'</span></button></th>';
   }).join('');
+  Object.assign(csv,{name:'my-view',headers,rows:sorted,graph:dashboardMyViewGraph,ticketRisks:myViewTicketRisks});
   const highlightKeys=new Set(state.myViewHighlightDue==='next7'?dashboardDueSoon(tickets,7).map(i=>i.key):state.myViewHighlightDue==='next31'?dashboardDueSoon(tickets,31).map(i=>i.key):[]);
   const rows=sorted.map(i=>'<tr class="my-view-row dashboard-ticket'+(highlightKeys.has(i.key)?' my-view-highlight':'')+'" data-key="'+esc(i.key)+'" data-my-view-key="'+esc(i.key)+'" tabindex="0" title="Open dependency chain for '+esc(i.key)+'">'+
     headers.map(([field])=>'<td data-my-col="'+field+'"'+(field==='summary'?' class="my-view-summary"':field==='epic'?' class="my-view-parent"':'')+'>'+myViewColumnCell(i,field)+'</td>').join('')+'</tr>').join('');
@@ -6396,7 +6641,7 @@ function myViewTableHtml(risksSnapshot){
     ? '<label class="my-view-remarkable-toggle" for="my-view-remarkable"><input type="checkbox" id="my-view-remarkable"'+(state.includeWithRemarkable?' checked':'')+'><span>Include With Remarkable</span><span class="my-view-remarkable-count">('+remarkableCount+')</span></label>'
     : '';
   return '<section class="my-view-table-section"><div class="my-view-table-heading"><div><h2>Assigned work <span class="dashboard-section-count">('+sorted.length+')</span></h2><p>Active tickets assigned to the selected user. Select a row to open its dependency chain. Click a heading to sort or drag it to reorder columns.</p></div>'+
-    '<div class="my-view-sort-actions">'+remarkableToggle+columnsPicker+'<span class="my-view-sort-status">'+(myViewSortChanged()?'Sorting not saved':(state.myViewSavedSorts?.[state.currentUserAccountId||'']?'Sorting saved':'Default sorting'))+'</span><button class="my-view-save-sort" type="button" id="my-view-save-sort"'+(!hasUser || !myViewSortChanged()?' disabled':'')+'>Save sort</button></div></div>'+
+    '<div class="my-view-sort-actions">'+remarkableToggle+columnsPicker+'<span class="my-view-sort-status">'+(myViewSortChanged()?'Sorting not saved':(state.myViewSavedSorts?.[state.currentUserAccountId||'']?'Sorting saved':'Default sorting'))+'</span><button class="my-view-save-sort" type="button" id="my-view-save-sort"'+(!hasUser || !myViewSortChanged()?' disabled':'')+'>Save sort</button>'+tableCsvButton(sorted.length)+'</div></div>'+
     '<div class="my-view-scroll-controls" hidden><span class="my-view-scroll-hint">Scroll to see more columns</span><button type="button" class="my-view-scroll-button" data-my-view-scroll="left" aria-label="Scroll assigned work left">&#8592;</button><button type="button" class="my-view-scroll-button" data-my-view-scroll="right" aria-label="Scroll assigned work right">&#8594;</button></div>'+ 
     '<div class="my-view-table-scroll" role="region" aria-label="Assigned work table, horizontally scrollable" tabindex="0"><table class="my-view-table"><thead><tr>'+headerHtml+'</tr></thead><tbody>'+
     (rows || '<tr><td colspan="'+headers.length+'" class="my-view-empty">'+(hasUser?'No active tickets assigned to this user.':'Choose a user above to see their tickets.')+'</td></tr>')+'</tbody></table></div></section>';
@@ -6419,7 +6664,9 @@ function renderMyView(){
   myViewColumnMenuController.abort();myViewColumnMenuController=new AbortController();
   const risks=dashboardRiskInfo(state.issues||[]);
   const personalHtml='<section class="dashboard-section dashboard-personal-view" id="my-view-personal"><div class="dashboard-section-head"><div class="dashboard-section-heading"><span class="dashboard-section-title">My view: '+esc(state.currentUserName||'Select a user')+'</span><span class="dashboard-section-note">Your active workload, delivery risks and deadlines</span></div><div class="personal-user-change"><label for="personal-user-mapping">Change user</label>'+dashboardPersonalUserOptions()+'</div></div>'+dashboardPersonalViewHtml(risks.active,risks)+'</section>';
-  board.insertAdjacentHTML('beforeend','<div class="my-view">'+personalHtml+myViewTableHtml(risks)+'</div>');
+  const csv={};
+  board.insertAdjacentHTML('beforeend','<div class="my-view">'+personalHtml+myViewTableHtml(risks,csv)+'</div>');
+  board.querySelector('.table-csv')?.addEventListener('click',()=>downloadTicketCsv(csv));
   const tableScroller=board.querySelector('.my-view-table-scroll');
   if(myViewScrollObserver){
     myViewScrollObserver.disconnect();
@@ -8653,6 +8900,7 @@ async function pollCompletedDownload(loadGeneration = state.loadGeneration){
         // Never apply a completed graph belonging to an older refresh.
         if(loadGeneration !== state.loadGeneration) return;
         state.issues=data.issues || [];
+        state.epics=data.epics || [];
         state.edges=data.edges || [];
         state.levels=data.levels || 0;
         state.cleanSnapshot=cloneCleanSnapshot();
@@ -8697,7 +8945,7 @@ async function load(resetSelection){
     // A newer refresh may have started while Jira was loading. Its response
     // is authoritative, so discard this older response completely.
     if(loadGeneration !== state.loadGeneration) return;
-    state.issues=d.issues || []; state.edges=d.edges || []; state.levels=d.levels || 0;
+    state.issues=d.issues || []; state.epics=d.epics || []; state.edges=d.edges || []; state.levels=d.levels || 0;
     hasLoadedJiraOnce=true;
     state.completedDownloadStatus=wantCompleted ? 'ready' : 'downloading';
     state.cleanSnapshot=cloneCleanSnapshot();
@@ -9063,6 +9311,7 @@ let ganttCurrent=null;
 let ganttReturnFocus=null;
 let ganttDayWidth=12;
 let ganttHoverKey=null,ganttLockedKey=null;
+let ganttCollapsedEpics=new Set();  // Reset when a new Gantt opens; not a saved preference.
 const GANTT_DAY_MS=86400000;
 function ganttDate(value){
   const match=/^(\d{4})-(\d{2})-(\d{2})/.exec(String(value||''));
@@ -9115,7 +9364,7 @@ function buildMilestoneGantt(milestoneKey){
   const byKey=new Map(all.map(i=>[i.key,i]));
   const rows=all.map(i=>{
     const schedule=ganttScheduleForIssue(i,edges,byKey);
-    return {key:i.key,summary:i.summary||'',status:i.status||'',assignee:i.assignee||'Unassigned',assigneeAccountId:i.assigneeAccountId||null,
+    return {key:i.key,summary:i.summary||'',status:i.status||'',assignee:i.assignee||'Unassigned',assigneeAccountId:i.assigneeAccountId||null,epicKey:i.epic?.key||null,
       milestone:i.key===milestoneKey,...schedule,color:ganttIssueColour(i.status),level:i.chainLevel||0};
   });
   const scheduled=rows.filter(r=>!r.reason&&r.start&&r.end);
@@ -9211,7 +9460,7 @@ function buildWholeProjectGantt(){
     const milestone=(i.labels||[]).some(label=>String(label).toLowerCase()==='milestone');
     const schedule=milestone?ganttProjectMilestoneSchedule(i,incoming,byKey):ganttScheduleForIssue(i,edges,byKey);
     return {key:i.key,summary:i.summary||'',status:i.status||'',assignee:i.assignee||'Unassigned',
-      assigneeAccountId:i.assigneeAccountId||null,milestone,...schedule,color:ganttIssueColour(i.status),level:i.level||0};
+      assigneeAccountId:i.assigneeAccountId||null,epicKey:i.epic?.key||null,milestone,...schedule,color:ganttIssueColour(i.status),level:i.level||0};
   });
   rows.sort((a,b)=>(a.level-b.level)||(a.start||'9999-12-31').localeCompare(b.start||'9999-12-31')||a.key.localeCompare(b.key));
   return {milestone:{key:'WHOLE-PROJECT',summary:'Whole project',isMilestone:false,isWholeProject:true},
@@ -9233,6 +9482,163 @@ function ganttBarTooltip(r){
   if(ganttCurrent?.isOverview)return r.key+' — '+r.summary+'\nStatus: '+(r.status||'Unspecified')+'\nStart: '+ganttDateLabel(ganttDate(r.start))+' ('+r.source+')'+'\nDue: '+ganttDateLabel(ganttDate(r.end));
   return r.key+' — '+r.summary+'\nStatus: '+(r.status||'Unspecified')+'\nStart: '+ganttDateLabel(ganttDate(r.start))+' ('+r.source+')\nDue: '+ganttDateLabel(ganttDate(r.end));
 }
+
+// Full Epic bounds come from *all* Jira children, not the selected Gantt rows.
+// Keep them outside the project board graph: none of these extra issues should
+// become visible dependency cards simply because an Epic is displayed.
+let ganttFullEpicBounds=null;
+let ganttFullEpicBoundsPromise=null;
+function ganttEpicBoundsRequest(){
+  if(!ganttCurrent||ganttCurrent.isOverview||state.ganttShowEpics!==true)return null;
+  const registry=new Set((state.epics||[]).map(e=>e.key));
+  const keys=[...new Set(ganttCurrent.rows.map(r=>r.epicKey).filter(key=>key&&registry.has(key)))].sort();
+  if(!keys.length)return null;
+  return {keys,signature:state.loadGeneration+'|'+keys.join(',')};
+}
+async function ensureAllEpicChildDates(){
+  const requestInfo=ganttEpicBoundsRequest();
+  if(!requestInfo)return;
+  if(ganttFullEpicBounds?.signature===requestInfo.signature)return;
+  if(ganttFullEpicBoundsPromise?.signature===requestInfo.signature)return ganttFullEpicBoundsPromise.promise;
+  const status=document.getElementById('gantt-export-status');
+  if(status)status.textContent='Loading dates from all Epic child tickets in Jira…';
+  const job=(async()=>{
+    const response=await fetch('/api/gantt-epic-bounds',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
+      body:JSON.stringify({keys:requestInfo.keys})});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||'Epic child dates could not be loaded.');
+    // A new Jira refresh or another Gantt may have started while fetching.
+    // Never publish stale dates over a newer snapshot.
+    if(ganttEpicBoundsRequest()?.signature!==requestInfo.signature)return;
+    ganttFullEpicBounds={signature:requestInfo.signature,bounds:result.bounds||{}};
+    redrawGanttPreservingScroll();
+    if(status)status.textContent='Epic dates include all Jira child tickets, including those not displayed.';
+  })();
+  ganttFullEpicBoundsPromise={signature:requestInfo.signature,promise:job};
+  try{return await job;}
+  finally{
+    if(ganttFullEpicBoundsPromise?.promise===job)ganttFullEpicBoundsPromise=null;
+  }
+}
+function requestAllEpicChildDates(){
+  ensureAllEpicChildDates().catch(err=>{
+    const status=document.getElementById('gantt-export-status');
+    if(status&&!document.getElementById('gantt-overlay')?.hidden){
+      status.textContent='Could not verify all Epic child dates: '+err.message;
+    }
+  });
+}
+
+// Build the *presented* hierarchy independently of the board graph. This keeps
+// dependency calculations, ticket selection and the All milestones Gantt intact.
+// PDF export uses these exact ordered, visible rows and the same redirected links.
+function ganttPresentedLayout(){
+  const d=ganttCurrent;
+  if(!d)return {scheduled:[],unscheduled:[],edges:[],epicKeys:[]};
+  if(d.isOverview||state.ganttShowEpics!==true){
+    return {scheduled:d.scheduled,unscheduled:d.unscheduled,edges:d.edges,epicKeys:[]};
+  }
+  const registry=new Map((state.epics||[]).map(e=>[e.key,e]));
+  const children=new Map();
+  d.rows.forEach(r=>{
+    if(!r.epicKey||!registry.has(r.epicKey)||r.epicKey===r.key)return;
+    if(!children.has(r.epicKey))children.set(r.epicKey,[]);
+    children.get(r.epicKey).push(r);
+  });
+  // The currently selected chain is ONLY a visibility filter, not an Epic's
+  // date boundary. Even before the full Jira lookup finishes, derive a
+  // provisional bound from every loaded project issue (including completed).
+  const allByKey=new Map((state.issues||[]).map(issue=>[issue.key,issue]));
+  const incoming=new Map();
+  (state.edges||[]).forEach(edge=>{
+    if(!incoming.has(edge.to))incoming.set(edge.to,[]);
+    incoming.get(edge.to).push(edge);
+  });
+  const knownChildren=new Map();
+  for(const issue of state.issues||[]){
+    const key=issue.epic?.key;
+    if(!key||!children.has(key))continue;
+    if(!knownChildren.has(key))knownChildren.set(key,[]);
+    const schedule=ganttScheduleForIssue(issue,incoming.get(issue.key)||[],allByKey);
+    knownChildren.get(key).push(schedule);
+  }
+  const fullBounds=ganttFullEpicBounds?.signature===ganttEpicBoundsRequest()?.signature
+    ?ganttFullEpicBounds.bounds:{};
+  const parentRows=new Map();
+  children.forEach((group,key)=>{
+    const epic=registry.get(key);
+    const known=knownChildren.get(key)||[];
+    const provisionalStarts=known.map(r=>ganttDate(r.start)).filter(n=>n!==null);
+    const provisionalEnds=known.map(r=>ganttDate(r.end)).filter(n=>n!==null);
+    // An empty Jira result must not discard known visible children (for
+    // example, if the account cannot search the Epic's historical children).
+    const all=fullBounds[key]&&fullBounds[key].childCount>0?fullBounds[key]:null;
+    const calculatedStart=all?ganttDate(all.start):provisionalStarts.length?Math.min(...provisionalStarts):null;
+    const calculatedEnd=all?ganttDate(all.end):provisionalEnds.length?Math.max(...provisionalEnds):null;
+    const explicitStart=ganttDate(epic.startDate),explicitEnd=ganttDate(epic.dueDate);
+    // Explicit Epic dates override individually. Otherwise use ALL Jira
+    // children, never just the tickets currently drawn in this chain.
+    const start=explicitStart!==null?explicitStart:calculatedStart;
+    const end=explicitEnd!==null?explicitEnd:calculatedEnd;
+    const reason=end===null?'No epic or child due date':start===null?'No epic or child start date':start>end?'Start falls after due date':'';
+    parentRows.set(key,{key,summary:epic.summary||'',status:epic.status||'Epic',
+      assignee:epic.assignee||'Unassigned',assigneeAccountId:null,
+      milestone:false,isEpic:true,epicChild:false,
+      start:start===null?null:ganttDateKey(start),end:end===null?null:ganttDateKey(end),
+      source:(explicitStart!==null?'Jira start':all?'Earliest child start (all Jira children)':'Earliest known child start')+' · '+(explicitEnd!==null?'Jira due':all?'Latest child due (all Jira children)':'Latest known child due'),
+      reason,color:'#c167f3',level:Math.min(...group.map(r=>r.level||0))});
+  });
+  // Keep siblings in their existing Gantt order, but move each parent's
+  // visible children directly underneath the single Epic row.
+  function groupSection(section,isScheduled){
+    const included=new Set(),output=[];
+    for(const row of section){
+      const key=row.epicKey;
+      if(!parentRows.has(key)){output.push(row);continue;}
+      if(included.has(key))continue;
+      included.add(key);
+      const epic=parentRows.get(key);
+      if((!epic.reason)===isScheduled)output.push(epic);
+      if(!ganttCollapsedEpics.has(key)){
+        section.filter(child=>child.epicKey===key).forEach(child=>output.push({...child,epicChild:true}));
+      }
+    }
+    return output;
+  }
+  const scheduled=groupSection(d.scheduled,true);
+  const unscheduled=groupSection(d.unscheduled,false);
+  // An Epic with explicit dates must remain visible even when *all* of its
+  // eligible children are unscheduled, and vice versa for unscheduled Epics.
+  for(const [key,epic] of parentRows){
+    const section=epic.reason?unscheduled:scheduled;
+    if(!section.some(row=>row.key===key))section.push(epic);
+  }
+  const scheduledKeys=new Set(scheduled.map(r=>r.key));
+  // Redirect an edge to a collapsed Epic's visible bar. Remove internal
+  // self-links and deduplicate multiple child edges folded into one arrow.
+  const alias=new Map();
+  for(const [key,group] of children){
+    if(ganttCollapsedEpics.has(key)&&scheduledKeys.has(key)){
+      for(const child of group)alias.set(child.key,key);
+    }
+  }
+  const seen=new Set(),edges=[];
+  for(const link of d.edges){
+    const from=alias.get(link.from)||link.from,to=alias.get(link.to)||link.to;
+    if(from===to||!scheduledKeys.has(from)||!scheduledKeys.has(to))continue;
+    const id=from+'\u0000'+to;
+    if(seen.has(id))continue;
+    seen.add(id);edges.push({from,to});
+  }
+  return {scheduled,unscheduled,edges,epicKeys:[...parentRows.keys()]};
+}
+function redrawGanttPreservingScroll(){
+  const viewport=document.getElementById('gantt-chart');
+  const left=viewport.scrollLeft,top=viewport.scrollTop;
+  ganttHoverKey=null;ganttLockedKey=null;
+  updateGanttControls();renderGanttChart();
+  viewport.scrollLeft=left;viewport.scrollTop=top;
+}
 function updateGanttControls(){
   ganttDayWidth=[6,12,20].includes(state.ganttScale) ? state.ganttScale : 12;
   document.querySelectorAll('[data-gantt-scale]').forEach(btn=>{
@@ -9244,6 +9650,15 @@ function updateGanttControls(){
   if(dependencyToggle) dependencyToggle.checked=state.ganttShowDependencies!==false;
   const narrowToggle=document.getElementById('gantt-narrow');
   if(narrowToggle)narrowToggle.checked=state.ganttNarrow===true;
+  const epicsAvailable=ganttCurrent?.isOverview!==true;
+  const epicControl=document.getElementById('gantt-epics-control');
+  const epicToggle=document.getElementById('gantt-show-epics');
+  if(epicControl)epicControl.hidden=!epicsAvailable;
+  if(epicToggle)epicToggle.checked=state.ganttShowEpics===true;
+  const epicActions=document.getElementById('gantt-epic-actions');
+  if(epicActions)epicActions.hidden=!epicsAvailable||state.ganttShowEpics!==true;
+  const epicLegend=document.getElementById('gantt-legend-epic');
+  if(epicLegend)epicLegend.hidden=!epicsAvailable||state.ganttShowEpics!==true;
   const completedLegend=document.getElementById('gantt-legend-completed');
   if(completedLegend) completedLegend.hidden=!state.showCompleted;
   const activeLegend=document.getElementById('gantt-legend-active');
@@ -9259,10 +9674,10 @@ function renderGanttChart(){
   const chart=document.getElementById('gantt-chart');
   const info=document.getElementById('gantt-counts');
   if(!chart||!ganttCurrent)return;
-  const d=ganttCurrent,rows=d.scheduled;
+  const d=ganttCurrent,presented=ganttPresentedLayout(),rows=presented.scheduled;
   const drawDependencies=state.ganttShowDependencies!==false;
-  info.textContent=(d.isOverview?'Milestones: ':d.isWholeProject?'Project tickets: ':'Tasks: ')+rows.length+' scheduled · '+d.unscheduled.length+' unscheduled · '+
-    d.edges.length+' direct dependencies'+(drawDependencies?'':' (hidden)')+' · '+
+  info.textContent=(d.isOverview?'Milestones: ':d.isWholeProject?'Project tickets: ':'Tasks: ')+rows.length+' scheduled · '+presented.unscheduled.length+' unscheduled · '+
+    presented.edges.length+' visible dependencies'+(drawDependencies?'':' (hidden)')+' · '+
     (state.showCompleted?'including':'excluding')+' completed';
   const maxDate=rows.length?Math.max(...rows.map(r=>ganttDate(r.end))):null;
   const minDate=rows.length?Math.min(...rows.map(r=>ganttDate(r.start))):null;
@@ -9306,8 +9721,9 @@ function renderGanttChart(){
     const length=((ganttDate(r.end)-ganttDate(r.start))/GANTT_DAY_MS+1)*ganttDayWidth;
     const bar=r.milestone&&!d.isOverview&&!d.isWholeProject?'<span class="gantt-diamond" style="left:'+(from+length-ganttDayWidth/2)+'px;background:#b45309" title="'+esc(ganttBarTooltip(r))+'"></span>':
       '<span class="gantt-bar" style="left:'+from+'px;width:'+Math.max(5,length-2)+'px;background:'+r.color+'" title="'+esc(ganttBarTooltip(r))+'"></span>';
-    return '<div class="gantt-task-row" data-gantt-key="'+esc(r.key)+'">'+
-      '<div class="gantt-task-label"><div class="gantt-task-info"><a href="'+esc(CFG.jiraBaseUrl+'/browse/'+r.key)+'" target="_blank" rel="noopener noreferrer" data-issue-key="'+esc(r.key)+'">'+esc(r.key)+'</a>'+
+    const epicToggle=r.isEpic?'<button type="button" class="gantt-epic-toggle" data-gantt-epic-toggle="'+esc(r.key)+'" aria-label="'+(ganttCollapsedEpics.has(r.key)?'Expand':'Collapse')+' '+esc(r.key)+'" aria-expanded="'+(ganttCollapsedEpics.has(r.key)?'false':'true')+'">'+(ganttCollapsedEpics.has(r.key)?'+':'−')+'</button>':'';
+    return '<div class="gantt-task-row'+(r.isEpic?' gantt-epic-row':'')+(r.epicChild?' gantt-epic-child':'')+'" data-gantt-key="'+esc(r.key)+'">'+
+      '<div class="gantt-task-label">'+epicToggle+'<div class="gantt-task-info"><a href="'+esc(CFG.jiraBaseUrl+'/browse/'+r.key)+'" target="_blank" rel="noopener noreferrer" data-issue-key="'+esc(r.key)+'">'+esc(r.key)+'</a>'+
       (r.milestone&&!d.isOverview?'<span class="gantt-milestone-tag">'+(d.isWholeProject||d.isMilestone?'MILESTONE':'SELECTED')+'</span>':'')+
       '<span class="gantt-task-summary" title="'+esc(r.summary)+'">'+esc(r.summary)+'</span>'+
       '<span class="gantt-task-dates">'+esc(ganttDateLabel(ganttDate(r.start)))+' – '+esc(ganttDateLabel(ganttDate(r.end)))+' · '+esc(r.source)+'</span></div>'+ganttAssigneeHtml(r)+'</div>'+
@@ -9347,7 +9763,7 @@ function renderGanttChart(){
       const trackLeft=track.getBoundingClientRect().left;
       return {start:rect.left-trackLeft,end:rect.right-trackLeft};
     });
-    d.edges.forEach(link=>{
+    presented.edges.forEach(link=>{
       const a=scheduledKeys.get(link.from),b=scheduledKeys.get(link.to);
       if(!a||!b||!endpoints[a.n]||!endpoints[b.n])return;
       // End of the visible blocker bar/diamond -> start of the visible
@@ -9366,24 +9782,26 @@ function renderGanttChart(){
     });
   }
   svg.insertAdjacentHTML('beforeend',arrows);
+  ganttCurrent.presentedEdges=presented.edges;
   attachTicketKeyModalHandlers(chart);
   applyGanttChainHighlight();
 
   const missing=document.getElementById('gantt-unscheduled');
-  const missingRows=d.unscheduled.map(r=>'<div class="gantt-unscheduled-item">'+
-    '<a href="'+esc(CFG.jiraBaseUrl+'/browse/'+r.key)+'" target="_blank" rel="noopener noreferrer" data-issue-key="'+esc(r.key)+'">'+esc(r.key)+'</a>'+
+  const missingRows=presented.unscheduled.map(r=>'<div class="gantt-unscheduled-item'+(r.isEpic?' gantt-epic-row':'')+(r.epicChild?' gantt-epic-child':'')+'">'+
+    '<span>'+(r.isEpic?'<button type="button" class="gantt-epic-toggle" data-gantt-epic-toggle="'+esc(r.key)+'" aria-expanded="'+(ganttCollapsedEpics.has(r.key)?'false':'true')+'">'+(ganttCollapsedEpics.has(r.key)?'+':'−')+'</button> ':'')+
+    '<a href="'+esc(CFG.jiraBaseUrl+'/browse/'+r.key)+'" target="_blank" rel="noopener noreferrer" data-issue-key="'+esc(r.key)+'">'+esc(r.key)+'</a></span>'+
     '<span title="'+esc(r.summary)+'">'+esc(r.summary)+'</span>'+
     '<strong>'+esc(r.reason||'No valid schedule')+'</strong></div>').join('');
-  missing.innerHTML='<div class="gantt-unscheduled-heading">Unscheduled ('+d.unscheduled.length+')</div>'+
+  missing.innerHTML='<div class="gantt-unscheduled-heading">Unscheduled ('+presented.unscheduled.length+')</div>'+
     (missingRows||'<div class="gantt-unscheduled-empty">'+(d.isOverview?'All milestones have valid start and due dates.':'All tickets have a valid start and due date.')+'</div>')+
-    '<p class="gantt-schedule-notes">'+(d.isOverview?'Milestone bars show start through due date. Start: Jira start date → first blocker after the preceding milestone (blockers use Jira start, previous blocker due + 1 day, or creation) → milestone creation date. Blocker tasks are not displayed.':d.isWholeProject?'All loaded project tickets are shown (including unconnected and completed). Milestone bars use project-stage start dates; task bars use Jira start, latest direct blocker due + 1 day, or creation. Missing/invalid schedules are listed separately.':'Start: Jira start date → day after latest direct blocker due date → Jira creation date. Tickets without a due date or with start after due date appear here.')+'</p>';
+    '<p class="gantt-schedule-notes">'+(d.isOverview?'Milestone bars show start through due date. Start: Jira start date → first blocker after the preceding milestone (blockers use Jira start, previous blocker due + 1 day, or creation) → milestone creation date. Blocker tasks are not displayed.':d.isWholeProject?'All project tickets, including unconnected ones, follow the Show completed setting. Milestone bars use project-stage start dates; task bars use Jira start, latest direct blocker due + 1 day, or creation. Epics span all their Jira child tickets unless explicitly dated, regardless of which rows are displayed. Missing/invalid schedules are listed separately.':'Start: Jira start date → day after latest direct blocker due date → Jira creation date. Tickets without a due date or with start after due date appear here.')+'</p>';
   attachTicketKeyModalHandlers(missing);
 }
 function ganttChainKeys(key){
   const keys=new Set([key]);
   if(!ganttCurrent)return keys;
   const back=new Map(),forward=new Map();
-  for(const edge of ganttCurrent.edges||[]){
+  for(const edge of ganttCurrent.presentedEdges||ganttCurrent.edges||[]){
     if(!back.has(edge.to))back.set(edge.to,[]);
     if(!forward.has(edge.from))forward.set(edge.from,[]);
     back.get(edge.to).push(edge.from);forward.get(edge.from).push(edge.to);
@@ -9477,7 +9895,7 @@ function closeMilestoneGantt(){
   if(document.getElementById('ticket-preview-modal'))closeTicketPreviewModal();
   overlay.hidden=true;
   document.body.classList.remove('gantt-open');
-  ganttCurrent=null;ganttHoverKey=null;ganttLockedKey=null;
+  ganttCurrent=null;ganttHoverKey=null;ganttLockedKey=null;ganttCollapsedEpics.clear();
   // Refresh the selected chain's connections if its layout changed while
   // the full-screen Gantt was open; no hidden redraws run under the overlay.
   scheduleDependencyLines();
@@ -9500,7 +9918,7 @@ document.getElementById('whole-project-gantt')?.addEventListener('click',e=>{
 function openGanttData(data,button){
   if(!data)return;
   state.ganttReturnContext=null;
-  ganttCurrent=data;ganttHoverKey=null;ganttLockedKey=null;
+  ganttCurrent=data;ganttHoverKey=null;ganttLockedKey=null;ganttCollapsedEpics.clear();
   ganttReturnFocus=button||document.activeElement;
   const overlay=document.getElementById('gantt-overlay');
   const kind=data.isWholeProject?'Project plan · all tickets':data.isOverview?'Project plan · milestones only':data.isMilestone?'Milestone timeline':'Selected chain timeline';
@@ -9513,6 +9931,7 @@ function openGanttData(data,button){
   updateGanttControls();
   renderGanttChart();
   scrollGanttToToday();
+  requestAllEpicChildDates();
   document.getElementById('gantt-close').focus();
 }
 function refreshOpenGanttAfterJiraLoad(){
@@ -9528,6 +9947,7 @@ function refreshOpenGanttAfterJiraLoad(){
   renderGanttChart();
   viewport.scrollLeft=left;viewport.scrollTop=top;
   document.getElementById('gantt-export-status').textContent='Refreshed from Jira.';
+  requestAllEpicChildDates();
 }
 async function exportMilestoneGanttPdf(){
   if(!ganttCurrent)return;
@@ -9536,7 +9956,11 @@ async function exportMilestoneGanttPdf(){
   const output=document.getElementById('gantt-output').value;
   btn.disabled=true;status.textContent='Generating complete PDF…';
   try{
-    const response=await fetch('/api/gantt-pdf',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({milestone:ganttCurrent.milestone,rows:ganttCurrent.rows,edges:state.ganttShowDependencies!==false?ganttCurrent.edges:[],scale:state.ganttScale,narrow:state.ganttNarrow===true,output})});
+    // Never export a provisional, view-limited Epic date range.
+    await ensureAllEpicChildDates();
+    status.textContent='Generating complete PDF…';
+    const presented=ganttPresentedLayout();
+    const response=await fetch('/api/gantt-pdf',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({milestone:ganttCurrent.milestone,rows:[...presented.scheduled,...presented.unscheduled],edges:state.ganttShowDependencies!==false?presented.edges:[],scale:state.ganttScale,narrow:state.ganttNarrow===true,output})});
     if(!response.ok){
       const err=await response.json().catch(()=>({}));
       throw new Error(err.error||'PDF generation failed ('+response.status+')');
@@ -9597,6 +10021,14 @@ function initMilestoneGantt(){
     if(!ganttLockedKey){ganttHoverKey=null;applyGanttChainHighlight();}
   });
   ganttViewport.addEventListener('click',e=>{
+    const toggle=e.target.closest('[data-gantt-epic-toggle]');
+    if(toggle){
+      e.preventDefault();e.stopPropagation();
+      const key=toggle.dataset.ganttEpicToggle;
+      if(ganttCollapsedEpics.has(key))ganttCollapsedEpics.delete(key);
+      else ganttCollapsedEpics.add(key);
+      redrawGanttPreservingScroll();return;
+    }
     const bar=e.target.closest('.gantt-bar,.gantt-diamond');
     if(bar&&state.ganttShowDependencies!==false){
       e.preventDefault();e.stopPropagation();
@@ -9606,11 +10038,36 @@ function initMilestoneGantt(){
     }
     const label=e.target.closest('.gantt-task-label');
     if(label&&!e.target.closest('a,button')){
+      if(label.closest('.gantt-epic-row'))return; // Epic isn't a board ticket.
       const key=label.closest('[data-gantt-key]')?.dataset.ganttKey;
       openGanttTicketChain(key);return;
     }
     // Clicking elsewhere in the Gantt clears a pinned dependency chain.
     if(ganttLockedKey){ganttLockedKey=null;ganttHoverKey=null;applyGanttChainHighlight();}
+  });
+  document.getElementById('gantt-unscheduled').addEventListener('click',e=>{
+    const toggle=e.target.closest('[data-gantt-epic-toggle]');
+    if(!toggle)return;
+    e.preventDefault();
+    const key=toggle.dataset.ganttEpicToggle;
+    if(ganttCollapsedEpics.has(key))ganttCollapsedEpics.delete(key);
+    else ganttCollapsedEpics.add(key);
+    redrawGanttPreservingScroll();
+  });
+  document.getElementById('gantt-show-epics').addEventListener('change',e=>{
+    state.ganttShowEpics=e.target.checked;
+    savePreferences({ganttShowEpics:state.ganttShowEpics});
+    // Toggling off retains the current open session's collapse selection.
+    redrawGanttPreservingScroll();
+    if(state.ganttShowEpics)requestAllEpicChildDates();
+  });
+  document.getElementById('gantt-expand-epics').addEventListener('click',()=>{
+    ganttCollapsedEpics.clear();redrawGanttPreservingScroll();
+  });
+  document.getElementById('gantt-collapse-epics').addEventListener('click',()=>{
+    const presented=ganttPresentedLayout();
+    presented.epicKeys.forEach(key=>ganttCollapsedEpics.add(key));
+    redrawGanttPreservingScroll();
   });
   ganttViewport.addEventListener('pointermove',updateGanttHoverGuide);
   ganttViewport.addEventListener('pointerleave',hideGanttHoverGuide);
